@@ -26,6 +26,7 @@ SOURCE_SHA = "a" * 40
 PARENT_SHA = "b" * 40
 TARGET_SHA = "c" * 40
 PR_HEAD_SHA = "d" * 40
+MERGE_TREE_SHA = "e" * 40
 RELEASE_RUN_ID = 98
 BOUNDARY_RUN_ID = 99
 RELEASE_CHECK_SUITE_ID = 198
@@ -214,23 +215,50 @@ def guard_responder(
     wrong_check_suite: bool = False,
     wrong_check_url: bool = False,
     final_main_sha: str = SOURCE_SHA,
+    merge_sha_mode: str = "exact",
+    dedicated_merge_sha_mode: str | None = None,
+    final_merge_sha_mode: str | None = None,
+    source_parent_sha: str = PARENT_SHA,
+    source_tree_sha: str = MERGE_TREE_SHA,
+    head_tree_sha: str = MERGE_TREE_SHA,
+    source_verified: bool = True,
+    source_verification_reason: str = "valid",
+    source_verified_at: str = "2026-08-10T00:00:01Z",
+    source_signature: str = "verified-signature",
+    source_verification_payload: str = "verified-payload",
+    source_committer_login: str = "web-flow",
+    source_committer_id: int = 19864447,
+    source_commit_committer_name: str = "GitHub",
+    source_commit_committer_email: str = "noreply@github.com",
+    source_commit_committer_date: str = "2026-08-09T23:59:59Z",
+    malformed_source_commit: bool = False,
+    malformed_head_commit: bool = False,
 ):
     repository = MODULE.load_config()["source_repository"]
     repository_id = MODULE.TARGET_REPOSITORY_IDS[repository]
     body = initial_body if initial_body is not None else exact_pr_body(repository)
     final_body = body if final_body is None else final_body
+    initial_dedicated_merge_sha_mode = (
+        merge_sha_mode
+        if dedicated_merge_sha_mode is None
+        else dedicated_merge_sha_mode
+    )
+    final_dedicated_merge_sha_mode = (
+        initial_dedicated_merge_sha_mode
+        if final_merge_sha_mode is None
+        else final_merge_sha_mode
+    )
     branch_calls = 0
     pull_calls = 0
     associated_scan = -1
 
-    def full_pull(pull_body: str) -> dict:
-        return {
+    def full_pull(pull_body: str, merge_mode: str) -> dict:
+        row = {
             "id": 70,
             "number": 7,
             "state": "closed",
             "merged": True,
             "merged_at": "2026-08-10T00:00:00Z",
-            "merge_commit_sha": SOURCE_SHA,
             "merged_by": {"login": "solo-owner"},
             "body": pull_body,
             "base": {
@@ -244,6 +272,15 @@ def guard_responder(
                 "repo": {"full_name": repository, "id": repository_id},
             },
         }
+        if merge_mode == "exact":
+            row["merge_commit_sha"] = SOURCE_SHA
+        elif merge_mode == "null":
+            row["merge_commit_sha"] = None
+        elif merge_mode == "wrong":
+            row["merge_commit_sha"] = TARGET_SHA
+        elif merge_mode != "omitted":
+            raise AssertionError(f"unsupported merge SHA mode: {merge_mode}")
+        return row
 
     def run_pull(number: int = 7) -> dict:
         return {
@@ -382,7 +419,7 @@ def guard_responder(
             )
         return rows
 
-    initial_pull = full_pull(body)
+    initial_pull = full_pull(body, merge_sha_mode)
     if associated_pages is None:
         associated_pages = [[copy.deepcopy(initial_pull)]]
     if associated_second_pages is None:
@@ -412,7 +449,45 @@ def guard_responder(
             return copy.deepcopy(pages[page - 1] if page <= len(pages) else [])
         if path == f"/repos/{repository}/pulls/7":
             pull_calls += 1
-            return full_pull(body if pull_calls == 1 else final_body)
+            return full_pull(
+                body if pull_calls == 1 else final_body,
+                initial_dedicated_merge_sha_mode
+                if pull_calls == 1
+                else final_dedicated_merge_sha_mode,
+            )
+        if path == f"/repos/{repository}/commits/{SOURCE_SHA}":
+            if malformed_source_commit:
+                return {"sha": SOURCE_SHA, "commit": []}
+            return {
+                "sha": SOURCE_SHA,
+                "parents": [{"sha": source_parent_sha}],
+                "committer": {
+                    "login": source_committer_login,
+                    "id": source_committer_id,
+                },
+                "commit": {
+                    "tree": {"sha": source_tree_sha},
+                    "committer": {
+                        "name": source_commit_committer_name,
+                        "email": source_commit_committer_email,
+                        "date": source_commit_committer_date,
+                    },
+                    "verification": {
+                        "verified": source_verified,
+                        "reason": source_verification_reason,
+                        "verified_at": source_verified_at,
+                        "signature": source_signature,
+                        "payload": source_verification_payload,
+                    },
+                },
+            }
+        if path == f"/repos/{repository}/commits/{PR_HEAD_SHA}":
+            if malformed_head_commit:
+                return {"sha": PR_HEAD_SHA, "commit": []}
+            return {
+                "sha": PR_HEAD_SHA,
+                "commit": {"tree": {"sha": head_tree_sha}},
+            }
         if path == f"/repos/{repository}/actions/runs":
             if query.get("head_sha") != [PR_HEAD_SHA] or query.get("event") != [
                 "pull_request"
@@ -651,6 +726,172 @@ class StaticSpaceContractTests(unittest.TestCase):
             )
             self.assertEqual(output_path.read_bytes(), MODULE.canonical_json(result))
             self.assertFalse(failure_path.exists())
+
+    def test_guard_authorizes_omitted_merge_revision_with_verified_squash(self) -> None:
+        repository = MODULE.load_config()["source_repository"]
+        environment = {
+            "GITHUB_REPOSITORY": repository,
+            "GITHUB_REF": "refs/heads/main",
+            "GITHUB_TOKEN": "github-test-token",
+            "GITHUB_API_URL": "https://api.github.test",
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            event_path = root / "event.json"
+            write_push_event(event_path)
+            with mock.patch.dict(os.environ, environment, clear=False):
+                with mock.patch.object(
+                    MODULE,
+                    "_request_json",
+                    side_effect=guard_responder(merge_sha_mode="omitted"),
+                ):
+                    result = MODULE.require_governed_main(
+                        SOURCE_SHA, event_path, root / "authorization.json"
+                    )
+            self.assertEqual(result["status"], "AUTHORIZED_EXACT_GOVERNED_MERGE")
+            self.assertEqual(result["pull_request"]["merge_revision"], SOURCE_SHA)
+
+    def test_guard_rejects_nonexact_or_malformed_squash_binding(self) -> None:
+        repository = MODULE.load_config()["source_repository"]
+        environment = {
+            "GITHUB_REPOSITORY": repository,
+            "GITHUB_REF": "refs/heads/main",
+            "GITHUB_TOKEN": "github-test-token",
+            "GITHUB_API_URL": "https://api.github.test",
+        }
+        variants = [
+            ("explicit null", guard_responder(merge_sha_mode="null"), "unambiguous merged PR"),
+            ("wrong merge SHA", guard_responder(merge_sha_mode="wrong"), "unambiguous merged PR"),
+            (
+                "dedicated availability drift",
+                guard_responder(
+                    merge_sha_mode="omitted", dedicated_merge_sha_mode="exact"
+                ),
+                "availability changed",
+            ),
+            (
+                "final availability drift",
+                guard_responder(
+                    merge_sha_mode="omitted", final_merge_sha_mode="exact"
+                ),
+                "availability changed",
+            ),
+            (
+                "wrong parent",
+                guard_responder(
+                    merge_sha_mode="omitted", source_parent_sha=TARGET_SHA
+                ),
+                "squash merge binding is not exact",
+            ),
+            (
+                "source tree mismatch",
+                guard_responder(
+                    merge_sha_mode="omitted", source_tree_sha=TARGET_SHA
+                ),
+                "squash merge binding is not exact",
+            ),
+            (
+                "head tree mismatch",
+                guard_responder(
+                    merge_sha_mode="omitted", head_tree_sha=TARGET_SHA
+                ),
+                "squash merge binding is not exact",
+            ),
+            (
+                "unverified source",
+                guard_responder(merge_sha_mode="omitted", source_verified=False),
+                "squash merge binding is not exact",
+            ),
+            (
+                "wrong verification reason",
+                guard_responder(
+                    merge_sha_mode="omitted", source_verification_reason="unsigned"
+                ),
+                "squash merge binding is not exact",
+            ),
+            (
+                "missing verification time",
+                guard_responder(
+                    merge_sha_mode="omitted", source_verified_at=""
+                ),
+                "squash merge binding is not exact",
+            ),
+            (
+                "missing signature",
+                guard_responder(merge_sha_mode="omitted", source_signature=""),
+                "squash merge binding is not exact",
+            ),
+            (
+                "wrong API committer",
+                guard_responder(
+                    merge_sha_mode="omitted", source_committer_login="attacker"
+                ),
+                "squash merge binding is not exact",
+            ),
+            (
+                "wrong committer id",
+                guard_responder(
+                    merge_sha_mode="omitted", source_committer_id=1
+                ),
+                "squash merge binding is not exact",
+            ),
+            (
+                "wrong commit committer",
+                guard_responder(
+                    merge_sha_mode="omitted",
+                    source_commit_committer_email="attacker@example.test",
+                ),
+                "squash merge binding is not exact",
+            ),
+            (
+                "commit time outside skew cap",
+                guard_responder(
+                    merge_sha_mode="omitted",
+                    source_commit_committer_date="2026-08-10T00:00:06Z",
+                ),
+                "squash merge binding is not exact",
+            ),
+            (
+                "malformed commit time",
+                guard_responder(
+                    merge_sha_mode="omitted",
+                    source_commit_committer_date="2026-08-10 00:00:00Z",
+                ),
+                "squash merge binding is malformed",
+            ),
+            (
+                "malformed source commit",
+                guard_responder(
+                    merge_sha_mode="omitted", malformed_source_commit=True
+                ),
+                "squash merge binding is malformed",
+            ),
+            (
+                "malformed head commit",
+                guard_responder(
+                    merge_sha_mode="omitted", malformed_head_commit=True
+                ),
+                "squash merge binding is malformed",
+            ),
+        ]
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            event_path = root / "event.json"
+            write_push_event(event_path)
+            with mock.patch.dict(os.environ, environment, clear=False):
+                for label, responder, diagnostic in variants:
+                    with self.subTest(label=label):
+                        with mock.patch.object(
+                            MODULE, "_request_json", side_effect=responder
+                        ):
+                            with self.assertRaisesRegex(
+                                MODULE.ContractError, diagnostic
+                            ):
+                                MODULE.require_governed_main(
+                                    SOURCE_SHA,
+                                    event_path,
+                                    root / f"{label}.json",
+                                )
 
     def test_guard_rejects_direct_push_and_spoofed_required_evidence(self) -> None:
         repository = MODULE.load_config()["source_repository"]

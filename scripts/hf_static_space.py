@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime
 import hashlib
 import json
 import os
@@ -62,6 +63,8 @@ GITHUB_API_VERSION = "2026-03-10"
 PUBLIC_GITHUB_API_ROOT = "https://api.github.com"
 GITHUB_PER_PAGE = 100
 GITHUB_MAX_PAGES = 100
+GITHUB_MERGE_TIMESTAMP_SKEW_CAP_SECONDS = 5.0
+GITHUB_TIMESTAMP = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 GOVERNED_MERGE_SCHEMA = "szl.github-governed-merge/v3"
 PR_BODY_MARKER_SCHEMA = "szl.pr-head/v1"
 PR_BODY_EVIDENCE_SCHEMA = "szl.pr-body-head/v1"
@@ -1001,9 +1004,16 @@ def _exact_merged_pull_projection(
     repository_id: int,
     before_sha: str,
     source_sha: str,
+    *,
+    merge_revision_redacted: bool = False,
 ) -> dict:
     if not isinstance(pull, dict) or pull.get("id") != candidate.get("id"):
         raise ContractError("merged pull-request readback is not exact")
+    merge_revision_is_exact = (
+        "merge_commit_sha" not in pull
+        if merge_revision_redacted
+        else pull.get("merge_commit_sha") == source_sha
+    )
     head = pull.get("head")
     base = pull.get("base")
     merged_by = pull.get("merged_by")
@@ -1015,7 +1025,7 @@ def _exact_merged_pull_projection(
         or not pull.get("merged")
         or not isinstance(pull.get("merged_at"), str)
         or not pull["merged_at"]
-        or pull.get("merge_commit_sha") != source_sha
+        or not merge_revision_is_exact
         or not isinstance(base, dict)
         or base.get("ref") != "main"
         or base.get("sha") != before_sha
@@ -1046,6 +1056,97 @@ def _exact_merged_pull_projection(
         "merged_by": merged_by["login"],
         "number": pull["number"],
     }
+
+
+def _require_exact_squash_merge_binding(
+    api_root: str,
+    token: str,
+    repository: str,
+    before_sha: str,
+    head_sha: str,
+    merged_at: str,
+    source_sha: str,
+) -> None:
+    source = _request_json(
+        f"{api_root}/repos/{repository}/commits/{source_sha}", token
+    )
+    head = _request_json(
+        f"{api_root}/repos/{repository}/commits/{head_sha}", token
+    )
+    if not isinstance(source, dict) or not isinstance(head, dict):
+        raise ContractError("GitHub-verified squash merge binding is malformed")
+    source_commit = source.get("commit")
+    head_commit = head.get("commit")
+    parents = source.get("parents")
+    source_committer = source.get("committer")
+    if (
+        not isinstance(source_commit, dict)
+        or not isinstance(head_commit, dict)
+        or not isinstance(parents, list)
+        or len(parents) != 1
+        or not isinstance(parents[0], dict)
+        or not isinstance(source_committer, dict)
+    ):
+        raise ContractError("GitHub-verified squash merge binding is malformed")
+    source_tree = source_commit.get("tree")
+    head_tree = head_commit.get("tree")
+    verification = source_commit.get("verification")
+    commit_committer = source_commit.get("committer")
+    if (
+        not isinstance(source_tree, dict)
+        or not isinstance(head_tree, dict)
+        or not isinstance(verification, dict)
+        or not isinstance(commit_committer, dict)
+    ):
+        raise ContractError("GitHub-verified squash merge binding is malformed")
+    try:
+        exact_source_sha = exact_sha(source.get("sha"), "squash merge revision")
+        exact_parent_sha = exact_sha(
+            parents[0].get("sha"), "squash merge parent revision"
+        )
+        exact_head_sha = exact_sha(head.get("sha"), "reviewed pull-request revision")
+        source_tree_sha = exact_sha(
+            source_tree.get("sha"), "squash merge tree revision"
+        )
+        head_tree_sha = exact_sha(
+            head_tree.get("sha"), "reviewed pull-request tree revision"
+        )
+        if (
+            not isinstance(merged_at, str)
+            or not GITHUB_TIMESTAMP.fullmatch(merged_at)
+            or not isinstance(commit_committer.get("date"), str)
+            or not GITHUB_TIMESTAMP.fullmatch(commit_committer["date"])
+        ):
+            raise ContractError("GitHub merge timestamps are not exact")
+        merged_timestamp = datetime.strptime(merged_at, "%Y-%m-%dT%H:%M:%SZ")
+        committer_timestamp = datetime.strptime(
+            commit_committer["date"], "%Y-%m-%dT%H:%M:%SZ"
+        )
+    except (ContractError, ValueError) as error:
+        raise ContractError(
+            "GitHub-verified squash merge binding is malformed"
+        ) from error
+    if (
+        exact_source_sha != source_sha
+        or exact_parent_sha != before_sha
+        or exact_head_sha != head_sha
+        or source_tree_sha != head_tree_sha
+        or source_committer.get("login") != "web-flow"
+        or source_committer.get("id") != 19864447
+        or commit_committer.get("name") != "GitHub"
+        or commit_committer.get("email") != "noreply@github.com"
+        or abs((committer_timestamp - merged_timestamp).total_seconds())
+        > GITHUB_MERGE_TIMESTAMP_SKEW_CAP_SECONDS
+        or verification.get("verified") is not True
+        or verification.get("reason") != "valid"
+        or not isinstance(verification.get("verified_at"), str)
+        or not verification["verified_at"]
+        or not isinstance(verification.get("signature"), str)
+        or not verification["signature"]
+        or not isinstance(verification.get("payload"), str)
+        or not verification["payload"]
+    ):
+        raise ContractError("GitHub-verified squash merge binding is not exact")
 
 
 def _require_latest_run_still_exact(
@@ -1147,7 +1248,10 @@ def require_governed_main(
             if isinstance(row, dict)
             and row.get("state") == "closed"
             and row.get("merged_at")
-            and row.get("merge_commit_sha") == source_sha
+            and (
+                "merge_commit_sha" not in row
+                or row.get("merge_commit_sha") == source_sha
+            )
             and isinstance(row.get("base"), dict)
             and row["base"].get("ref") == "main"
             and row["base"].get("sha") == before_sha
@@ -1161,6 +1265,14 @@ def require_governed_main(
         if type(number) is not int or number <= 0:
             raise ContractError("associated pull-request number is malformed")
         pull = _request_json(f"{api_root}/repos/{repository}/pulls/{number}", token)
+        candidate_merge_revision_redacted = "merge_commit_sha" not in candidate
+        pull_merge_revision_redacted = (
+            isinstance(pull, dict) and "merge_commit_sha" not in pull
+        )
+        if candidate_merge_revision_redacted != pull_merge_revision_redacted:
+            raise ContractError(
+                "merged pull-request merge-revision availability changed"
+            )
         pull_evidence = _exact_merged_pull_projection(
             pull,
             candidate,
@@ -1168,9 +1280,20 @@ def require_governed_main(
             expected_repository_id,
             before_sha,
             source_sha,
+            merge_revision_redacted=candidate_merge_revision_redacted,
         )
         head_sha = pull_evidence["head_revision"]
         head_ref = pull_evidence["head_ref"]
+        if candidate_merge_revision_redacted:
+            _require_exact_squash_merge_binding(
+                api_root,
+                token,
+                repository,
+                before_sha,
+                head_sha,
+                pull_evidence["merged_at"],
+                source_sha,
+            )
         query = urllib.parse.urlencode(
             {"event": "pull_request", "head_sha": head_sha}
         )
@@ -1252,6 +1375,13 @@ def require_governed_main(
         final_pull = _request_json(
             f"{api_root}/repos/{repository}/pulls/{number}", token
         )
+        final_merge_revision_redacted = (
+            isinstance(final_pull, dict) and "merge_commit_sha" not in final_pull
+        )
+        if final_merge_revision_redacted != candidate_merge_revision_redacted:
+            raise ContractError(
+                "merged pull-request merge-revision availability changed"
+            )
         final_pull_evidence = _exact_merged_pull_projection(
             final_pull,
             candidate,
@@ -1259,7 +1389,18 @@ def require_governed_main(
             expected_repository_id,
             before_sha,
             source_sha,
+            merge_revision_redacted=final_merge_revision_redacted,
         )
+        if final_merge_revision_redacted:
+            _require_exact_squash_merge_binding(
+                api_root,
+                token,
+                repository,
+                before_sha,
+                final_pull_evidence["head_revision"],
+                final_pull_evidence["merged_at"],
+                source_sha,
+            )
         if canonical_json(final_pull_evidence) != canonical_json(pull_evidence):
             raise ContractError("merged pull-request evidence changed during authorization")
         final_associated = _complete_list_inventory(

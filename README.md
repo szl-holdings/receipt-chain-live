@@ -1,3 +1,5 @@
+> **Status re-measured 2026-12-01 (estate D-audit pass 3, receipted):** the Space referenced by this README no longer exists: `SZLHOLDINGS/receipt-chain-live` returns HF API 404 at re-measurement (2026-12-01 ~06:2xZ, device rail, token-side). Classification: repo-archived / space-down. Live-claims below are historical; this dated banner supersedes them.
+
 ---
 title: Receipt Chain Live
 emoji: 🔗
